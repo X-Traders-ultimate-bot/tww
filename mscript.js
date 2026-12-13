@@ -1,348 +1,506 @@
-(function () {
+/* ============================================================================
+ * twx-kit — client-side UI kit for tradowix.com/trading + /trades
+ * Entry: native "Tournaments" control. No floating button.
+ * Verify any selector on the live page with:  __TWX_KIT__.scan()
+ * Teardown:                                  __TWX_KIT__.destroy()
+ * ==========================================================================*/
+(() => {
   'use strict';
 
-  if (window.__twx && typeof window.__twx.destroy === 'function') {
-    window.__twx.destroy();
-  }
+  if (window.__TWX_KIT__) { try { window.__TWX_KIT__.destroy(); } catch (_) {} }
 
-  var P = 'twx_m_';
+  /* ---------------------------------------------------------------- config */
+  const NS       = 'twx_';
+  const HOST_Z   = 2147483001;
+  const DEBOUNCE = 120;
+  const HOTKEY   = { alt: true, shift: true, code: 'KeyZ' };
 
-  function read(k, d) {
-    try { var v = localStorage.getItem(P + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; }
-  }
-  function write(k, v) {
-    try { localStorage.setItem(P + k, JSON.stringify(v)); } catch (e) {}
-  }
-
-  var S = {
-    alive: true,
-    busy: false,
-    open: false,
-    pend: false,
-    allowNativeTournament: false,
-    obs: null,
-    poll: null,
-    host: null,
-    root: null,
-    cfg: {
-      demoToLive: true,
-      liveBal: '',
-      demoBal: '',
-      swapBal: false,
-      name: 'XTraders',
-      flag: 'pk',
-      rank: '1',
-      pnl: '0.00',
-      tradesToday: '0'
-    }
+  const SEL = {
+    nav       : 'button, a, [role="button"], [role="tab"], [role="menuitem"]',
+    header    : 'header, [data-app-header], [role="banner"]',
+    row       : '[data-rank], tr, li',
+    accountPop: '[role="dialog"], [role="menu"], [data-radix-popper-content-wrapper]',
+    assetMenu : '[role="listbox"], [data-radix-popper-content-wrapper], [role="dialog"]',
+    flag      : 'span.fi, .fi, [class*="fi-"]',
+    profile   : '[data-profile], [data-user-card], [aria-label*="profile" i]',
   };
 
-  function load() {
-    var saved = read('cfg', null);
-    if (saved && typeof saved === 'object') {
-      S.cfg = Object.assign({}, S.cfg, saved);
-    }
-  }
+  const LABEL = {
+    tournaments: /^tournaments?$/i,
+    more       : /^(more|menu)$/i,
+    leaderboard: /^(leaderboard|top traders|ranking)$/i,
+    trades     : /^(trades?|trades? history|trading history|history)$/i,
+  };
 
-  function save() {
-    write('cfg', S.cfg);
-  }
+  // "+" prefix or "%" suffix => payout / win-profit chip. Never a balance.
+  const PAYOUT = /(^\s*\+)|(%\s*$)/;
+  // Leading minus allowed (-$10.00, -10.00). Leading "+" is filtered by PAYOUT.
+  const MONEY  = /^(?:-\s?)?\$?\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?$/;
+  const RANK   = /^#?\s?\d{1,4}$/;
 
-  function fmtMoney(v) {
-    var n = parseFloat(String(v == null ? 0 : v).replace(/[^0-9.-]/g, ''));
-    if (isNaN(n)) n = 0;
-    var sign = n < 0 ? '-' : '';
-    return sign + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  }
+  const DEFAULTS = {
+    masquerade  : false,
+    boardBadge  : true,
+    flagCode    : '',
+    liveBalance : '',
+    demoBalance : '',
+  };
 
-  function isKit(el) {
-    if (!el) return false;
-    if (S.host && (el === S.host || S.host.contains(el))) return true;
-    if (el.closest && el.closest('[data-twx-kit="1"]')) return true;
-    return false;
-  }
+  /* ------------------------------------------- forward refs (TDZ-safe) */
+  let host = null;
+  let observer = null;
+  let panel = null;
 
-  function leaves(scope) {
-    var all = (scope || document).querySelectorAll('span,div,p,h1,h2,h3,h4,strong,b,button,a,td,li');
-    var out = [];
-    for (var i = 0; i < all.length; i++) {
-      if (!isKit(all[i]) && all[i].children.length === 0) out.push(all[i]);
+  /* ----------------------------------------------------------------- state */
+  let state = readState();
+
+  function readState() {
+    const out = { ...DEFAULTS };
+    for (const k of Object.keys(DEFAULTS)) {
+      const raw = localStorage.getItem(NS + k);
+      if (raw === null) continue;
+      out[k] = typeof DEFAULTS[k] === 'boolean' ? raw === '1' : raw;
     }
     return out;
   }
 
-  function setTxt(el, val) {
-    if (!el || isKit(el) || el.children.length > 0) return;
-    if (el.textContent !== val) el.textContent = val;
+  function setState(key, value) {
+    localStorage.setItem(NS + key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+    state = readState();
   }
 
-  function replaceDemoText(root) {
-    if (!root || isKit(root)) return;
-    var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-    var n, list = [];
-    while ((n = w.nextNode())) {
-      if (n.parentElement && isKit(n.parentElement)) continue;
-      if (/\bdemo\b/i.test(n.nodeValue)) list.push(n);
+  function clearState() {
+    Object.keys(DEFAULTS).forEach((k) => localStorage.removeItem(NS + k));
+  }
+
+  /* ------------------------------------------------------------- dom utils */
+  const isOwn = (n) => !!n && !!host && (n === host || n.getRootNode?.() !== document);
+  const norm  = (el) => (el?.textContent || '').replace(/\s+/g, ' ').trim();
+  const isPayout = (el) => PAYOUT.test(norm(el));
+  const isMoney  = (el) => MONEY.test(norm(el)) && !isPayout(el);
+
+  function write(el, value) {
+    if (!el || el.textContent === value) return false;
+    el.textContent = value;
+    return true;
+  }
+
+  function cssPath(el) {
+    const parts = [];
+    let n = el;
+    while (n && n.nodeType === 1 && parts.length < 9) {
+      if (n.id) { parts.unshift(`${n.tagName.toLowerCase()}#${n.id}`); break; }
+      let seg = n.tagName.toLowerCase();
+      const cls = [...n.classList].filter((c) => !/^fi-/.test(c)).slice(0, 2);
+      if (cls.length) seg += '.' + cls.join('.');
+      const parent = n.parentElement;
+      if (parent) seg += `:nth-child(${[...parent.children].indexOf(n) + 1})`;
+      parts.unshift(seg);
+      n = n.parentElement;
     }
-    list.forEach(function (t) {
-      var next = t.nodeValue
-        .replace(/\bDemo Account\b/gi, 'Live Account')
-        .replace(/\bDEMO ACCOUNT\b/g, 'LIVE ACCOUNT')
-        .replace(/\bDEMO\b/g, 'LIVE')
-        .replace(/\bDemo\b/g, 'Live');
-      if (t.nodeValue !== next) t.nodeValue = next;
+    return parts.join(' > ');
+  }
+
+  /* -------------------------------------------------------- re-entry guard */
+  let busy = false;
+  function guarded(fn) {
+    return (...args) => {
+      if (busy) return;
+      busy = true;
+      try { fn(...args); }
+      finally { if (observer) observer.takeRecords(); busy = false; }
+    };
+  }
+
+  /* -------------------------------------------------------------- routing */
+  const push    = history.pushState;
+  const replace = history.replaceState;
+  const route   = () => location.pathname.replace(/\/+$/, '') || '/';
+
+  const onRoute = guarded(() => { panel && panel.sync(); decorate(); });
+
+  history.pushState    = function (...a) { const r = push.apply(this, a);    onRoute(); return r; };
+  history.replaceState = function (...a) { const r = replace.apply(this, a); onRoute(); return r; };
+  addEventListener('popstate', onRoute);
+
+  /* ---------------------------------------------------------------- flags */
+  function inAssetMenu(flag) {
+    const box = flag.closest(SEL.assetMenu);
+    if (!box) return false;
+    return /(select asset|currency pair|otc|forex|crypto|stocks|commodit|indices)/i.test(box.textContent || '');
+  }
+
+  function flagAllowed(flag) {
+    if (inAssetMenu(flag)) return false;              // deny-first, always wins
+    if (flag.closest(SEL.header)) return true;
+    if (flag.closest(SEL.profile)) return true;
+    const row = flag.closest(SEL.row);
+    if (row) {
+      if (RANK.test(norm(row.querySelector('[data-rank], b, strong') || row))) return true;
+      if (/\d+\s+trades?\s+today/i.test(row.textContent || '')) return true;
+    }
+    return false;
+  }
+
+  function applyFlags() {
+    const code = state.flagCode.toLowerCase();
+    document.querySelectorAll(SEL.flag).forEach((flag) => {
+      if (isOwn(flag)) return;
+      const cur = [...flag.classList].find((c) => /^fi-[a-z]{2}$/.test(c));
+      if (!cur) return;
+
+      if (!code || !flagAllowed(flag)) {
+        const orig = flag.dataset.twxOrig;
+        if (orig && cur !== orig) flag.classList.replace(cur, orig);
+        return;
+      }
+      if (!flag.dataset.twxOrig) flag.dataset.twxOrig = cur;
+      if (cur !== 'fi-' + code) flag.classList.replace(cur, 'fi-' + code);
     });
   }
 
-  function setFlagEl(el, cc) {
-    if (!el || isKit(el) || !/^[a-z]{2}$/.test(cc)) return;
-    if (el.tagName === 'IMG') {
-      var url = 'https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.3.2/flags/4x3/' + cc + '.svg';
-      if (el.src !== url) el.src = url;
-    } else if (/fi-/.test(el.className)) {
-      var next = el.className.replace(/fi-[a-z]{2}/g, 'fi-' + cc);
-      if (el.className !== next) el.className = next;
-    }
-  }
-
-  function applyAll() {
-    if (!S.alive || S.busy || location.pathname.indexOf('/trading') !== 0) return;
-    S.busy = true;
-    try {
-      var nodes = leaves();
-      var bodyText = ((document.body && document.body.innerText) || '');
-      var isDemoView = /demo account/i.test(bodyText) || /you're now trading on a\s+demo account/i.test(bodyText);
-
-      // 1. Balances & Demo/Live icons/badges
-      var effLive = S.cfg.swapBal ? S.cfg.demoBal : S.cfg.liveBal;
-      var effDemo = S.cfg.swapBal ? S.cfg.liveBal : S.cfg.demoBal;
-
-      if (effLive !== '' && effLive != null && !isDemoView) {
-        var liveFmt = fmtMoney(effLive);
-        for (var b1 = 0; b1 < nodes.length; b1++) {
-          var elB1 = nodes[b1];
-          var txtB1 = (elB1.textContent || '').trim();
-          if (/^[+\-]?\s?\$\s?\d{1,3}(,\d{3})*(\.\d{1,2})?$/.test(txtB1)) {
-            var top1 = elB1.getBoundingClientRect().top;
-            if (top1 < 120) setTxt(elB1, liveFmt);
-          }
-        }
-      }
-
-      if (effDemo !== '' && effDemo != null && isDemoView) {
-        var demoFmt = fmtMoney(effDemo);
-        for (var b2 = 0; b2 < nodes.length; b2++) {
-          var elB2 = nodes[b2];
-          var txtB2 = (elB2.textContent || '').trim();
-          if (/^[+\-]?\s?\$\s?\d{1,3}(,\d{3})*(\.\d{1,2})?$/.test(txtB2)) {
-            var top2 = elB2.getBoundingClientRect().top;
-            if (top2 < 420) setTxt(elB2, demoFmt);
-          }
-        }
-      }
-
-      // 2. Demo -> Live rebrand while keeping badge/icon structure intact
-      if (S.cfg.demoToLive) {
-        replaceDemoText(document.querySelector('header, nav') || document.body);
-        for (var i = 0; i < nodes.length; i++) {
-          var el = nodes[i];
-          var t = (el.textContent || '').trim();
-          if (/^(demo|live|real)$/i.test(t) && /demo/i.test(t)) {
-            setTxt(el, t === t.toUpperCase() ? 'LIVE' : 'Live');
-          } else if (/demo account/i.test(t)) {
-            setTxt(el, t.replace(/demo account/i, 'Live Account'));
-          } else if (/you're now trading on a\s+demo account/i.test(t)) {
-            setTxt(el, t.replace(/demo account/i, 'Live account'));
-          }
-        }
-      }
-
-      // 3. Name, Flag, Leaderboard Rank, P&L & Trades Today
-      var cc = (S.cfg.flag || '').toLowerCase().trim().slice(0, 2);
-      if (/^[a-z]{2}$/.test(cc)) {
-        var flags = document.querySelectorAll('[class*="fi-"],[class*="flag" i]');
-        for (var f = 0; f < flags.length; f++) setFlagEl(flags[f], cc);
-      }
-
-      var name = (S.cfg.name || '').trim();
-      var tradesNum = String(parseInt(S.cfg.tradesToday, 10) || 0);
-      var pnlTxt = fmtMoney(S.cfg.pnl);
-      var rankNum = String(parseInt(S.cfg.rank, 10) || 1);
-
-      for (var j = 0; j < nodes.length; j++) {
-        var nEl = nodes[j];
-        var nTxt = (nEl.textContent || '').trim();
-        if (name && (nTxt === 'XTraders' || nTxt === 'Mohid') && nTxt !== name) {
-          setTxt(nEl, name);
-        }
-        if (/^\d+\s+trades\s+today$/i.test(nTxt)) {
-          setTxt(nEl, tradesNum + ' trades today');
-        }
-      }
-
-      if (bodyText.toLowerCase().indexOf('leaderboard') > -1) {
-        var flagHtml = /^[a-z]{2}$/.test(cc)
-          ? '<img src="https://cdn.jsdelivr.net/gh/lipis/flag-icons@7.3.2/flags/4x3/' + cc + '.svg" style="width:16px;height:12px;border-radius:2px;object-fit:cover;vertical-align:middle;margin-right:6px" />'
-          : '';
-        var lbHtml = '<span>#' + rankNum + ' · ' + flagHtml + (name || 'XTraders') + ' (' + tradesNum + ' trades today)</span><span style="color:#16a34a">+' + pnlTxt + '</span>';
-        var existing = document.querySelector('[data-twx-lb="1"]');
-        var listBox = document.querySelector('tbody, [class*="leaderboard" i] ul, [class*="leaderboard" i] [class*="list" i]') || document.querySelector('main');
-        if (!existing && listBox && !isKit(listBox)) {
-          var row = document.createElement('div');
-          row.setAttribute('data-twx-lb', '1');
-          row.setAttribute('data-twx-kit', '1');
-          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:9px 12px;margin:6px 0;border-radius:10px;background:rgba(111,61,250,.14);border:1px solid rgba(111,61,250,.45);font-size:12px;font-weight:700;';
-          row.innerHTML = lbHtml;
-          listBox.insertBefore(row, listBox.firstChild);
-        } else if (existing && existing.innerHTML !== lbHtml) {
-          existing.innerHTML = lbHtml;
-        }
-      }
-    } finally {
-      S.busy = false;
-    }
-  }
-
-  function schedule() {
-    if (S.pend) return;
-    S.pend = true;
-    setTimeout(function () { S.pend = false; applyAll(); }, 80);
-  }
-
-  function toggle(force) {
-    if (!S.root) return;
-    S.open = force == null ? !S.open : !!force;
-    S.root.getElementById('panel').classList.toggle('show', S.open);
-    if (S.open) syncUI();
-  }
-
-  function syncUI() {
-    if (!S.root) return;
-    S.root.getElementById('i_live').checked = !!S.cfg.demoToLive;
-    S.root.getElementById('i_swap').checked = !!S.cfg.swapBal;
-    S.root.getElementById('i_livebal').value = S.cfg.liveBal || '';
-    S.root.getElementById('i_demobal').value = S.cfg.demoBal || '';
-    S.root.getElementById('i_name').value = S.cfg.name || '';
-    S.root.getElementById('i_flag').value = S.cfg.flag || '';
-    S.root.getElementById('i_rank').value = S.cfg.rank || '';
-    S.root.getElementById('i_pnl').value = S.cfg.pnl || '';
-    S.root.getElementById('i_trades').value = S.cfg.tradesToday || '';
-  }
-
-  function buildUI() {
-    var host = document.createElement('div');
-    host.id = '__twx_m_host';
-    host.setAttribute('data-twx-kit', '1');
-    var root = host.attachShadow({ mode: 'open' });
-    root.innerHTML = [
-      '<style>',
-      ':host{all:initial}*{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}',
-      '#panel{position:fixed;right:14px;bottom:70px;width:305px;max-height:76vh;overflow:auto;background:#0e0e16;color:#f1f5f9;',
-      'border:1px solid #2b2b3d;border-radius:12px;padding:12px;display:none;z-index:2147483001;box-shadow:0 18px 50px #000b;font-size:12px}',
-      '#panel.show{display:block}',
-      '.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:700;color:#d8ceff}',
-      '.top button{background:none;border:0;color:#94a3b8;font-size:16px;cursor:pointer}',
-      '.row{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:11.5px}',
-      '.f{display:flex;flex-direction:column;gap:3px;margin:6px 0}',
-      '.f label{font-size:10px;color:#94a3b8;text-transform:uppercase}',
-      '.f input{height:27px;padding:0 8px;border-radius:7px;border:1px solid #2d2d42;background:#161622;color:#fff;font-size:12px}',
-      '.btns{display:flex;gap:6px;margin-top:10px}',
-      'button.b{flex:1;height:28px;border-radius:7px;border:1px solid #6f3dfa;background:#6f3dfa;color:#fff;font-size:11px;font-weight:600;cursor:pointer}',
-      'button.b.sec{background:#191926;border-color:#2d2d42;color:#cbd5e1}',
-      '</style>',
-      '<div id="panel">',
-        '<div class="top"><span>Terminal Kit</span><button id="b_close">&times;</button></div>',
-        '<label class="row"><input type="checkbox" id="i_live"> Demo → Live mode</label>',
-        '<label class="row"><input type="checkbox" id="i_swap"> Swap Live ↔ Demo balances</label>',
-        '<div class="f"><label>Live Balance (USD)</label><input id="i_livebal" placeholder="250"></div>',
-        '<div class="f"><label>Demo Balance (USD)</label><input id="i_demobal" placeholder="10000"></div>',
-        '<div class="f"><label>Name</label><input id="i_name" placeholder="XTraders"></div>',
-        '<div class="f"><label>Flag (2 letters)</label><input id="i_flag" maxlength="2" placeholder="pk"></div>',
-        '<div class="f"><label>Leaderboard Rank (#)</label><input id="i_rank" placeholder="1"></div>',
-        '<div class="f"><label>Leaderboard P&amp;L (USD)</label><input id="i_pnl" placeholder="500"></div>',
-        '<div class="f"><label>Trades Today</label><input id="i_trades" placeholder="12"></div>',
-        '<div class="btns"><button class="b" id="b_apply">Apply</button><button class="b sec" id="b_real">Real Tournaments</button></div>',
-      '</div>'
-    ].join('');
-
-    document.documentElement.appendChild(host);
-    S.host = host;
-    S.root = root;
-    syncUI();
-
-    root.getElementById('b_close').addEventListener('click', function () { toggle(false); });
-    root.getElementById('b_apply').addEventListener('click', function () {
-      S.cfg.demoToLive = !!root.getElementById('i_live').checked;
-      S.cfg.swapBal = !!root.getElementById('i_swap').checked;
-      S.cfg.liveBal = root.getElementById('i_livebal').value.trim();
-      S.cfg.demoBal = root.getElementById('i_demobal').value.trim();
-      S.cfg.name = root.getElementById('i_name').value.trim();
-      S.cfg.flag = root.getElementById('i_flag').value.trim().toLowerCase().slice(0, 2);
-      S.cfg.rank = root.getElementById('i_rank').value.trim();
-      S.cfg.pnl = root.getElementById('i_pnl').value.trim();
-      S.cfg.tradesToday = root.getElementById('i_trades').value.trim();
-      save();
-      applyAll();
-      toggle(false);
+  /* ----------------------------------------------------------------- mode */
+  /* Identity scopes, widest-to-narrowest: header first, then any account
+     switcher / top-bar popup that actually carries a mode word or a value. */
+  function modeScopes() {
+    const out = [];
+    const add = (el) => { if (el && !isOwn(el) && !out.includes(el)) out.push(el); };
+    add(document.querySelector(SEL.header));
+    document.querySelectorAll(SEL.accountPop).forEach((el) => {
+      const t = (el.textContent || '').toLowerCase();
+      if (/\b(demo|live)\b/.test(t) || /[$€£]\s?\d/.test(t)) add(el);
     });
-    root.getElementById('b_real').addEventListener('click', function () {
-      toggle(false);
-      var els = document.querySelectorAll('button, a, [role="button"], div, span');
-      for (var i = 0; i < els.length; i++) {
-        if (!isKit(els[i]) && (els[i].innerText || '').trim().toLowerCase() === 'tournaments') {
-          S.allowNativeTournament = true;
-          els[i].click();
-          break;
-        }
-      }
-    });
+    return out;
   }
 
-  function findTournamentTrigger(target) {
-    if (!target || !(target instanceof Element) || isKit(target)) return null;
-    var el = target.closest('button, a, [role="button"], [role="tab"], div, span, li');
-    if (!el || isKit(el)) return null;
-    var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-    var aria = (el.getAttribute('aria-label') || '').toLowerCase();
-    var href = (el.getAttribute('href') || '').toLowerCase();
-    if (txt === 'tournaments' || txt === 'tournament' || aria.indexOf('tournament') > -1 || href.indexOf('tournament') > -1) {
-      return el;
+  function modeLabel() {
+    for (const scope of modeScopes()) {
+      for (const el of scope.querySelectorAll('span, div, p, button')) {
+        if (isOwn(el) || el.children.length > 1) continue;
+        if (/^(demo|live)$/i.test(norm(el))) return el;
+      }
     }
-    var nav = el.closest('nav, footer, [class*="bottom" i], [class*="nav" i], [class*="tab" i]');
-    if (nav && txt.indexOf('tournament') > -1) return el;
     return null;
   }
 
-  function onDocClick(e) {
-    var trig = findTournamentTrigger(e.target);
-    if (!trig) return;
-    if (S.allowNativeTournament) {
-      S.allowNativeTournament = false;
+  function scoreBalance(el, scope) {
+    let score = 0;
+    if (scope === document.querySelector(SEL.header)) score += 3;          // header wins
+    const ctx = (el.closest('header, section, [data-app-header]')?.textContent || '').toLowerCase();
+    if (/\b(balance|equity|wallet)\b/.test(ctx)) score += 2;
+    if (el.closest(SEL.row)) score -= 1;                                   // trade rows lose
+    score -= Math.min(el.querySelectorAll('*').length, 5) * 0.1;           // leaf nodes win
+    return score;
+  }
+
+  function balanceNodes() {
+    const scored = [];
+    for (const scope of modeScopes()) {
+      for (const el of scope.querySelectorAll('span, div, p, b, strong')) {
+        if (isOwn(el) || el.children.length > 1) continue;
+        if (!isMoney(el)) continue;
+        scored.push([scoreBalance(el, scope), el]);
+      }
+    }
+    scored.sort((a, b) => b[0] - a[0]);
+    return scored.map(([, el]) => el);
+  }
+
+  function captureNativeBalance() {
+    if (state.masquerade) return;
+    const label = modeLabel();
+    const real = (label?.dataset.twxOrigLabel || norm(label)).toLowerCase() === 'live'
+      ? 'liveBalance' : 'demoBalance';
+    const value = norm(balanceNodes()[0]);
+    if (value && value !== state[real]) setState(real, value);
+  }
+
+  function applyMode() {
+    const label = modeLabel();
+    if (label) {
+      const raw = (label.dataset.twxOrigLabel || norm(label)).toLowerCase();
+      if (raw === 'demo' || raw === 'live') label.dataset.twxOrigLabel = raw;
+      const real = label.dataset.twxOrigLabel === 'live' ? 'Live' : 'Demo';
+      write(label, state.masquerade ? 'Live' : real);   // icon/badge nodes untouched
+    }
+    if (!state.masquerade) return;
+    const target = state.liveBalance;
+    if (!target) return;
+    const node = balanceNodes()[0];
+    if (node) write(node, target);
+  }
+
+  /* ---------------------------------------------------------- board/trades */
+  function decorateBoard() {
+    document.querySelectorAll(SEL.row).forEach((row) => {
+      if (isOwn(row) || row.children.length < 2) return;
+      const rank = [...row.querySelectorAll('b, strong, span')].find((n) => RANK.test(norm(n)));
+      if (!rank) return;
+      const badge = row.querySelector('[data-twix-badge]');
+      if (!state.boardBadge) { if (badge) badge.remove(); return; }
+      if (badge) return;
+      const el = document.createElement('i');
+      el.dataset.twxBadge = '1';
+      el.textContent = 'LIVE';
+      el.style.cssText =
+        'font-style:normal;font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;' +
+        'margin-left:6px;background:rgba(131,87,255,.14);color:#8357ff;vertical-align:middle';
+      rank.after(el);
+    });
+  }
+
+  const decorate = guarded(() => {
+    captureNativeBalance();
+    applyMode();
+    applyFlags();
+    decorateBoard();
+  });
+
+  /* ------------------------------------------------------------ observation */
+  let timer = 0;
+  const schedule = () => { clearTimeout(timer); timer = setTimeout(decorate, DEBOUNCE); };
+
+  observer = new MutationObserver((records) => {
+    for (const r of records) {
+      const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      if (isOwn(target)) continue;
+      schedule();
       return;
     }
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    toggle();
+  });
+
+  /* -------------------------------------------------------------------- ui */
+  host = document.createElement('div');
+  host.id = 'twx-kit-host';
+  host.style.cssText = `position:fixed;inset:0;z-index:${HOST_Z};pointer-events:none`;
+
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = `
+    <style>
+      :host { all: initial; }
+      .sheet {
+        position: absolute; top: 0; right: 0; height: 100%; width: 320px; max-width: 88vw;
+        background: #12141b; color: #e6e8ef; border-left: 1px solid #23262f;
+        font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; padding: 16px;
+        display: flex; flex-direction: column; gap: 13px; overflow-y: auto;
+        transform: translateX(102%); transition: transform .18s ease; pointer-events: auto;
+      }
+      .sheet[data-open="1"] { transform: none; }
+      h1 { margin: 0; font-size: 12px; letter-spacing: .09em; text-transform: uppercase; color: #8d93a5; }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .row span { color: #c8ccd8; }
+      button, input { font: inherit; }
+      button { cursor: pointer; border-radius: 7px; border: 1px solid #2c303b; background: #1a1d26; color: #dfe2ea; padding: 6px 10px; }
+      button:hover { border-color: #8357ff; }
+      button[data-on="1"] { background: #8357ff; border-color: #8357ff; color: #fff; }
+      input { width: 100%; border-radius: 7px; border: 1px solid #2c303b; background: #0e1016; color: #e6e8ef; padding: 6px 8px; }
+      .hint { margin: 4px 0 0; color: #6f7484; font-size: 11px; }
+      .foot { margin-top: auto; display: flex; gap: 8px; }
+      .foot button { flex: 1; }
+    </style>
+    <aside class="sheet">
+      <h1>twx-kit</h1>
+      <div class="row"><span>Demo shown as Live</span><button data-k="masquerade">Masquerade</button></div>
+      <div class="row"><span>Leaderboard badge</span><button data-k="boardBadge">Badge</button></div>
+      <div>
+        <div class="row"><span>Live balance</span></div>
+        <input data-f="liveBalance" inputmode="decimal" placeholder="1,204.30">
+      </div>
+      <div>
+        <div class="row"><span>Demo balance</span></div>
+        <input data-f="demoBalance" inputmode="decimal" placeholder="10,000.00">
+      </div>
+      <div class="row">
+        <button data-act="swap">Swap</button>
+        <button data-act="capture">Capture native</button>
+      </div>
+      <div>
+        <div class="row"><span>Identity flag</span></div>
+        <input data-f="flagCode" maxlength="2" placeholder="us">
+        <p class="hint">Leaderboard, profile, header only. Pair menus excluded.</p>
+      </div>
+      <div class="row">
+        <button data-act="scan">Scan console</button>
+      </div>
+      <div class="foot">
+        <button data-act="native">Real Tournaments</button>
+        <button data-act="close">Close</button>
+      </div>
+    </aside>`;
+
+  const sheet = shadow.querySelector('.sheet');
+
+  panel = {
+    open()   { sheet.dataset.open = '1'; this.sync(); },
+    close()  { sheet.dataset.open = '0'; },
+    toggle() { sheet.dataset.open === '1' ? this.close() : this.open(); },
+    sync() {
+      sheet.querySelectorAll('[data-k]').forEach((b) => { b.dataset.on = state[b.dataset.k] ? '1' : '0'; });
+      sheet.querySelectorAll('[data-f]').forEach((i) => {
+        const v = state[i.dataset.f] || '';
+        if (document.activeElement !== i && i.value !== v) i.value = v;
+      });
+    },
+  };
+
+  sheet.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+
+    if (btn.dataset.k) {
+      setState(btn.dataset.k, !state[btn.dataset.k]);
+      panel.sync();
+      return decorate();
+    }
+
+    switch (btn.dataset.act) {
+      case 'swap': {
+        const live = state.liveBalance;
+        setState('liveBalance', state.demoBalance);
+        setState('demoBalance', live);
+        panel.sync();
+        return decorate();
+      }
+      case 'capture': return decorate();
+      case 'scan':    return scan();
+      case 'native': {
+        const target = [...document.querySelectorAll(SEL.nav)]
+          .find((b) => LABEL.tournaments.test(norm(b)));
+        panel.close();
+        if (target) replay(target);
+        return;
+      }
+      case 'close': return panel.close();
+    }
+  });
+
+  sheet.addEventListener('input', (e) => {
+    const f = e.target.dataset.f;
+    if (!f) return;
+    setState(f, e.target.value.replace(/[^\d.,a-z-]/gi, ''));
+    if (f === 'flagCode') decorate();
+  });
+
+  /* --------------------------------------------------------------- nav hook */
+  let synthetic = false;
+
+  function replay(btn) {
+    synthetic = true;
+    try { btn.click(); }
+    finally { queueMicrotask(() => { synthetic = false; }); }
   }
 
+  function onNavClick(event) {
+    if (synthetic || event.__twx) return;
+    const btn = event.target instanceof Element ? event.target.closest(SEL.nav) : null;
+    if (!btn || isOwn(btn)) return;
+
+    const label = norm(btn);
+    const kind = LABEL.tournaments.test(label) ? 'tournaments'
+      : LABEL.more.test(label)        ? 'more'
+      : LABEL.leaderboard.test(label) ? 'leaderboard'
+      : LABEL.trades.test(label)      ? 'trades'
+      : null;
+    if (!kind) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+
+    if (kind === 'tournaments') panel.toggle();
+    else panel.open();
+  }
+
+  const onKey = (e) => {
+    if (e.altKey === HOTKEY.alt && e.shiftKey === HOTKEY.shift && e.code === HOTKEY.code) {
+      e.preventDefault();
+      panel.toggle();
+    }
+    if (e.key === 'Escape' && sheet.dataset.open === '1') panel.close();
+  };
+
+  /* ------------------------------------------------------------------ scan */
+  function scan() {
+    const nav = [], modes = [], money = [], flags = [], rows = [];
+
+    document.querySelectorAll(SEL.nav).forEach((el) => {
+      if (isOwn(el)) return;
+      const label = norm(el);
+      const kind = Object.keys(LABEL).find((k) => LABEL[k].test(label)) || '';
+      if (kind) nav.push({ label, kind, path: cssPath(el) });
+    });
+
+    const label = modeLabel();
+    if (label) modes.push({ text: norm(label), path: cssPath(label) });
+
+    balanceNodes().slice(0, 20).forEach((el, i) => money.push({ rank: i, text: norm(el), path: cssPath(el) }));
+
+    document.querySelectorAll(SEL.flag).forEach((el) => {
+      if (isOwn(el)) return;
+      flags.push({
+        text: norm(el),
+        verdict: flagAllowed(el) ? 'ALLOW' : (inAssetMenu(el) ? 'DENY:pair' : 'DENY:scope'),
+        path: cssPath(el),
+      });
+    });
+
+    document.querySelectorAll(SEL.row).forEach((el) => {
+      if (isOwn(el) || el.children.length < 2) return;
+      rows.push({ text: norm(el).slice(0, 90), path: cssPath(el) });
+    });
+
+    console.group('%c[twx scan] ' + route(), 'color:#8357ff;font-weight:bold');
+    console.table(nav.slice(0, 30));
+    console.table(modes.slice(0, 10));
+    console.table(money);
+    console.table(flags.slice(0, 60));
+    console.table(rows.slice(0, 40));
+    console.log('state', { ...state });
+    console.groupEnd();
+  }
+
+  /* ------------------------------------------------------------------- api */
+  const api = {
+    get state() { return { ...state }; },
+    set(key, value) { setState(key, value); decorate(); },
+    scan,
+    refresh: decorate,
+    open: () => panel.open(),
+    close: () => panel.close(),
+    destroy,
+  };
+
+  /* ------------------------------------------------------------------ boot */
+  document.documentElement.appendChild(host);
+  document.addEventListener('click', onNavClick, true);
+  document.addEventListener('keydown', onKey, true);
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  decorate();
+
+  /* ---------------------------------------------------------------- teardown */
   function destroy() {
-    S.alive = false;
-    if (S.obs) S.obs.disconnect();
-    if (S.poll) clearInterval(S.poll);
-    document.removeEventListener('click', onDocClick, true);
-    if (S.host && S.host.parentNode) S.host.parentNode.removeChild(S.host);
-    document.querySelectorAll('[data-twx-lb]').forEach(function (n) { n.remove(); });
+    clearTimeout(timer);
+    observer.disconnect();
+
+    document.removeEventListener('click', onNavClick, true);
+    document.removeEventListener('keydown', onKey, true);
+    removeEventListener('popstate', onRoute);
+
+    history.pushState    = push;
+    history.replaceState = replace;
+
+    document.querySelectorAll('[data-twix-badge]').forEach((el) => el.remove());
+
+    document.querySelectorAll('[data-twix-orig]').forEach((flag) => {
+      const orig = flag.dataset.twxOrig;
+      const cur = [...flag.classList].find((c) => /^fi-[a-z]{2}$/.test(c));
+      if (orig && cur) flag.classList.replace(cur, orig);
+      delete flag.dataset.twxOrig;
+    });
+
+    host.remove();
+    if (window.__TWX_KIT__ === api) delete window.__TWX_KIT__;
   }
 
-  window.__twx = { toggle: toggle, apply: applyAll, destroy: destroy };
-
-  load();
-  if (location.pathname.indexOf('/trading') !== 0) return;
-  buildUI();
-  document.addEventListener('click', onDocClick, true);
-  S.obs = new MutationObserver(schedule);
-  S.obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-  S.poll = setInterval(applyAll, 800);
-  applyAll();
+  window.__TWX_KIT__ = api;
 })();
