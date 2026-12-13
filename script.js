@@ -32,9 +32,7 @@
     trades     : /^(trades?|trades? history|trading history|history)$/i,
   };
 
-  // "+" prefix or "%" suffix => payout / win-profit chip. Never a balance.
   const PAYOUT = /(^\s*\+)|(%\s*$)/;
-  // Leading minus allowed (-$10.00, -10.00). Leading "+" is filtered by PAYOUT.
   const MONEY  = /^(?:-\s?)?\$?\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?$/;
   const RANK   = /^#?\s?\d{1,4}$/;
 
@@ -69,18 +67,14 @@
     state = readState();
   }
 
-  function clearState() {
-    Object.keys(DEFAULTS).forEach((k) => localStorage.removeItem(NS + k));
-  }
-
   /* ------------------------------------------------------------- dom utils */
-  const isOwn = (n) => !!n && !!host && (n === host || n.getRootNode?.() !== document);
-  const norm  = (el) => (el?.textContent || '').replace(/\s+/g, ' ').trim();
+  const isOwn    = (n) => !!n && !!host && (n === host || host.contains(n) || n.getRootNode?.() !== document);
+  const norm     = (el) => (el?.textContent || '').replace(/\s+/g, ' ').trim();
   const isPayout = (el) => PAYOUT.test(norm(el));
   const isMoney  = (el) => MONEY.test(norm(el)) && !isPayout(el);
 
   function write(el, value) {
-    if (!el || el.textContent === value) return false;
+    if (!el || isOwn(el) || el.textContent === value) return false;
     el.textContent = value;
     return true;
   }
@@ -131,7 +125,7 @@
   }
 
   function flagAllowed(flag) {
-    if (inAssetMenu(flag)) return false;              // deny-first, always wins
+    if (inAssetMenu(flag)) return false;
     if (flag.closest(SEL.header)) return true;
     if (flag.closest(SEL.profile)) return true;
     const row = flag.closest(SEL.row);
@@ -160,8 +154,6 @@
   }
 
   /* ----------------------------------------------------------------- mode */
-  /* Identity scopes, widest-to-narrowest: header first, then any account
-     switcher / top-bar popup that actually carries a mode word or a value. */
   function modeScopes() {
     const out = [];
     const add = (el) => { if (el && !isOwn(el) && !out.includes(el)) out.push(el); };
@@ -185,11 +177,11 @@
 
   function scoreBalance(el, scope) {
     let score = 0;
-    if (scope === document.querySelector(SEL.header)) score += 3;          // header wins
+    if (scope === document.querySelector(SEL.header)) score += 3;
     const ctx = (el.closest('header, section, [data-app-header]')?.textContent || '').toLowerCase();
     if (/\b(balance|equity|wallet)\b/.test(ctx)) score += 2;
-    if (el.closest(SEL.row)) score -= 1;                                   // trade rows lose
-    score -= Math.min(el.querySelectorAll('*').length, 5) * 0.1;           // leaf nodes win
+    if (el.closest(SEL.row)) score -= 1;
+    score -= Math.min(el.querySelectorAll('*').length, 5) * 0.1;
     return score;
   }
 
@@ -209,8 +201,8 @@
   function captureNativeBalance() {
     if (state.masquerade) return;
     const label = modeLabel();
-    const real = (label?.dataset.twxOrigLabel || norm(label)).toLowerCase() === 'live'
-      ? 'liveBalance' : 'demoBalance';
+    const modeStr = (label?.dataset.twxOrig || norm(label) || '').toLowerCase();
+    const real = modeStr === 'live' ? 'liveBalance' : 'demoBalance';
     const value = norm(balanceNodes()[0]);
     if (value && value !== state[real]) setState(real, value);
   }
@@ -218,10 +210,10 @@
   function applyMode() {
     const label = modeLabel();
     if (label) {
-      const raw = (label.dataset.twxOrigLabel || norm(label)).toLowerCase();
-      if (raw === 'demo' || raw === 'live') label.dataset.twxOrigLabel = raw;
-      const real = label.dataset.twxOrigLabel === 'live' ? 'Live' : 'Demo';
-      write(label, state.masquerade ? 'Live' : real);   // icon/badge nodes untouched
+      const raw = (label.dataset.twxOrig || norm(label)).toLowerCase();
+      if (raw === 'demo' || raw === 'live') label.dataset.twxOrig = raw;
+      const real = label.dataset.twxOrig === 'live' ? 'Live' : 'Demo';
+      write(label, state.masquerade ? 'Live' : real);
     }
     if (!state.masquerade) return;
     const target = state.liveBalance;
@@ -236,7 +228,7 @@
       if (isOwn(row) || row.children.length < 2) return;
       const rank = [...row.querySelectorAll('b, strong, span')].find((n) => RANK.test(norm(n)));
       if (!rank) return;
-      const badge = row.querySelector('[data-twix-badge]');
+      const badge = row.querySelector('[data-twx-badge]');
       if (!state.boardBadge) { if (badge) badge.remove(); return; }
       if (badge) return;
       const el = document.createElement('i');
@@ -480,7 +472,7 @@
   /* ---------------------------------------------------------------- teardown */
   function destroy() {
     clearTimeout(timer);
-    observer.disconnect();
+    if (observer) observer.disconnect();
 
     document.removeEventListener('click', onNavClick, true);
     document.removeEventListener('keydown', onKey, true);
@@ -489,16 +481,16 @@
     history.pushState    = push;
     history.replaceState = replace;
 
-    document.querySelectorAll('[data-twix-badge]').forEach((el) => el.remove());
+    document.querySelectorAll('[data-twx-badge]').forEach((el) => el.remove());
 
-    document.querySelectorAll('[data-twix-orig]').forEach((flag) => {
+    document.querySelectorAll('[data-twx-orig]').forEach((flag) => {
       const orig = flag.dataset.twxOrig;
       const cur = [...flag.classList].find((c) => /^fi-[a-z]{2}$/.test(c));
-      if (orig && cur) flag.classList.replace(cur, orig);
+      if (orig && cur && cur !== orig) flag.classList.replace(cur, orig);
       delete flag.dataset.twxOrig;
     });
 
-    host.remove();
+    if (host) host.remove();
     if (window.__TWX_KIT__ === api) delete window.__TWX_KIT__;
   }
 
